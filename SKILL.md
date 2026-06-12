@@ -1,6 +1,6 @@
 ---
 name: summarize
-version: 1.0.0
+version: 1.1.0
 description: |
   Summarize a web article, blog post, newsletter, HN thread, tweet, or any other
   long-form content the user shares a link to. Produces a structured Chinese
@@ -11,6 +11,8 @@ description: |
   "TL;DR + 重点", or any user request to extract structured insights from a URL.
   Skip when: the user just wants a one-liner, the content is already short
   (<300 words), or they want verbatim translation rather than synthesis.
+  自动检测 digest / 周刊 / newsletter 类源材料，切换到链接增强模式，
+  强制附加每条原文链接方便展开阅读。
 ---
 
 # Summarize
@@ -175,11 +177,81 @@ description: |
    - 若浏览器被防爬/付费墙，备用 `curl` + 解析
    - 若内容很短（< 300 字），仍跑模板但压缩正文
 2. **读全文**：用 `get_readable` 或 `get_text` 提取内容，**不要只读开头**
-3. **识别结构**：先扫一遍标出 H1/H2/H3，**保留作者原有结构意图**
-4. **提炼主题**：用你自己的话写下 3-8 个主题，写成章节标题
-5. **填充五段**：按模板输出
-6. **元观察验证**：回头看 § 4，**至少 3 条不能是文章里直接说的**——必须是 reader-must-infer 信号
-7. **方向收尾**：3-4 个不同切面的深入方向
+3. **判断是否 digest 模式**：扫 H2/H3 数量 + outbound 链接数
+   - 满足触发条件（标题含「周刊/issue/digest」、并列小节 ≥ 6、outbound ≥ 10）→ 切到 **Digest Mode**（见下节）
+   - 用 `execute_js` 批量抓所有 `<a>` 的 href + text，按 H2/H3 分段配对
+   - 普通文章 → 默认模式，跳到 step 5
+4. **识别结构**：先扫一遍标出 H1/H2/H3，**保留作者原有结构意图**
+5. **提炼主题**：用你自己的话写下 3-8 个主题，写成章节标题
+6. **填充五段**：按模板输出
+7. **元观察验证**：回头看 § 4，**至少 3 条不能是文章里直接说的**——必须是 reader-must-infer 信号
+8. **方向收尾**：3-4 个不同切面的深入方向
+
+## Digest / Newsletter Mode（聚合型内容扩展）
+
+> 当**被总结的对象本身就是一份目录清单**（周刊、月报、newsletter、技术 digest、榜单），摘要必须附加每条原始链接，否则读者无法展开阅读。**链接缺失 = 任务失败**。
+
+### 触发条件（满足任一即可）
+
+| 信号 | 示例 |
+|------|------|
+| 标题含「周刊 / 周报 / 月报 / monthly / weekly / digest / newsletter / issue / 期」 | 阮一峰科技爱好者周刊、TLDR Newsletter、ByteByteGo Weekly |
+| 页面有 6+ 个并列小节，每节是独立条目 + 简短描述 | 月度精选、推荐榜单 |
+| 单页 outbound 链接 ≥ 10 个 | Hacker News Best、GitHub Trending 汇总 |
+| 作者身份是 curator / editor（信息搬运者） | 阮一峰、Ben Thompson、Simon Willison |
+
+### 链接提取
+
+```js
+// 页面已加载完成后，用 execute_js 批量抓链接
+const anchors = Array.from(document.querySelectorAll(
+  'article a, .entry-content a, main a, div#main-content a, div.post-content a'
+));
+return anchors.map(a => ({
+  text: (a.innerText || '').trim().slice(0, 120),
+  href: a.href
+}));
+```
+
+SPA / 单页应用结构不规则时，备用方案：
+- `get_backbone max_depth=3` 拿 DOM 结构
+- 按 H2/H3 锚点把 anchor 列表分段配对
+
+### 输出模板（digest 变体）
+
+**§ 1 基本信息**：补一行「周刊主页 / 投稿入口 / 联系 / 订阅 RSS」
+
+**§ 3 章节式正文** —— 每个并列板块用表格强制附链接：
+
+```markdown
+### 板块名（10 条）
+
+| # | 标题 | 链接 |
+|---|------|------|
+| 1 | xxx | [原文](https://...) |
+| 2 | yyy | [@xxx 投稿](https://github.com/...) ｜[原文](https://...) |
+```
+
+**头条长文**（如 rsync 争论、AI 客服漏洞）不强行表格化，仍用 § 章节式正文，但**每个核心论据后附 source link**。
+
+### Anti-Patterns（digest 专属）
+
+❌ 不要把所有链接堆在文末「参考资料」——读者要的是**就地展开**，不是二次跳转  
+❌ 不要省略板块名——保留作者原有结构意图（「工具 / AI 相关 / 资源 / 文章 / 言论」等）  
+❌ 不要只给标题不给链接——digest 模式下**链接是核心价值**，缺失 = 任务失败  
+❌ 不要把投稿 issue 链接当成原文链接——除非作者本人在 issue 内写完整内容，否则要标注「投稿来源」  
+❌ 不要给同一篇文章重复两遍链接——一次表格里给一次即可
+
+### 与默认模式的差异
+
+| 维度 | 默认模式 | Digest 模式 |
+|------|---------|------------|
+| 元观察重点 | 论点 + 隐藏背景 | 跨篇联系 + 板块结构信号 |
+| 表格使用 | 对比类内容 | **每个并列板块** |
+| 链接密度 | 偶尔引用 | **强制每条附链接** |
+| 长度 | 400-1500 字 | 800-2000 字（链接占空间） |
+
+---
 
 ## Skip Conditions
 
