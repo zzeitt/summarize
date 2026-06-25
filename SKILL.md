@@ -1,6 +1,6 @@
 ---
 name: summarize
-version: 1.1.0
+version: 1.2.0
 description: |
   Summarize a web article, blog post, newsletter, HN thread, tweet, or any other
   long-form content the user shares a link to. Produces a structured Chinese
@@ -13,6 +13,8 @@ description: |
   (<300 words), or they want verbatim translation rather than synthesis.
   自动检测 digest / 周刊 / newsletter 类源材料，切换到链接增强模式，
   强制附加每条原文链接方便展开阅读。
+  对 Hacker News / Reddit 类讨论线程，优先走 Algolia / .json API
+  （curl HTML 在 iSH 出站经常被 GFW 墙，browser_use WebKit 偶发 about:blank）。
 ---
 
 # Summarize
@@ -175,12 +177,13 @@ description: |
 
 1. **抓取**：`browser_use navigate` → `wait_for_dom_stable` → 必要时 `scroll` / `screenshot`
    - 若浏览器被防爬/付费墙，备用 `curl` + 解析
+   - **HN / Reddit 链接 → 切到 Discussion Thread Mode**（Algolia / .json API），不要走 HTML 抓取
    - 若内容很短（< 300 字），仍跑模板但压缩正文
 2. **读全文**：用 `get_readable` 或 `get_text` 提取内容，**不要只读开头**
-3. **判断是否 digest 模式**：扫 H2/H3 数量 + outbound 链接数
-   - 满足触发条件（标题含「周刊/issue/digest」、并列小节 ≥ 6、outbound ≥ 10）→ 切到 **Digest Mode**（见下节）
-   - 用 `execute_js` 批量抓所有 `<a>` 的 href + text，按 H2/H3 分段配对
-   - 普通文章 → 默认模式，跳到 step 5
+3. **判断内容类型 → 选模式**：
+   - **digest / 周刊 / newsletter**：扫 H2/H3 数量 + outbound 链接数 → 切到 Digest Mode
+   - **讨论线程（HN / Reddit / X）**：评论嵌套树 → 切到 Discussion Thread Mode
+   - **普通文章 / 教程 / 新闻**：默认模式，跳到 step 5
 4. **识别结构**：先扫一遍标出 H1/H2/H3，**保留作者原有结构意图**
 5. **提炼主题**：用你自己的话写下 3-8 个主题，写成章节标题
 6. **填充五段**：按模板输出
@@ -250,6 +253,113 @@ SPA / 单页应用结构不规则时，备用方案：
 | 表格使用 | 对比类内容 | **每个并列板块** |
 | 链接密度 | 偶尔引用 | **强制每条附链接** |
 | 长度 | 400-1500 字 | 800-2000 字（链接占空间） |
+
+---
+
+## Discussion Thread Mode（HN / Reddit / X 类讨论线程）
+
+> 当 URL 指向一个**带嵌套评论的讨论线程**时，默认按本节抓取 + 组织。
+> 核心变化：① 抓取阶段用 API 替代 HTML 解析；② 章节式正文按**立场聚类**而非按文章结构。
+
+### 抓取优先级（按可用性降序）
+
+| # | 方案 | 命令 / 端点 | 适用 | 已知问题 |
+|---|------|------------|------|----------|
+| 1 | **Algolia API** | `curl -sL https://hn.algolia.com/api/v1/items/<id>` | **HN 首选** | 评论发布后前几小时 `points=null` |
+| 2 | **Reddit .json** | `curl -sL https://www.reddit.com/r/<sub>/comments/<id>/.json -A "Mozilla/5.0"` | **Reddit 首选** | 触发 anti-bot 时返回 403，需加 UA |
+| 3 | `browser_use` | navigate + wait_for_dom_stable + get_readable | X / Twitter / 无 API 平台 | iSH WebKit 偶发 about:blank 重置 |
+| 4 | `curl` HTML | `curl -sL <url> -A "..."` | **fallback**，国内镜像可用时 | iSH 出站到 HN/Wiki/Google 被 GFW 墙 |
+
+**经验**：iSH shell 出站到 `news.ycombinator.com` / `en.wikipedia.org` / `www.google.com` / `*.twitter.com` 全部被 GFW 在 TCP 层 RST，**curl 直接 EXIT 28**。`browser_use` WebKit 偶发"navigate 报成功但 `document.body.innerText.length=0`"的 about:blank 重置——此时**退到 Algolia / Reddit .json API**。Algolia 域名（`hn.algolia.com`）未被墙，是 HN 抓取最稳链路。
+
+### Algolia JSON 结构
+
+```json
+{
+  "id": 48668199,
+  "type": "story",
+  "title": "Ask HN: Where is our profession (programmer) going?",
+  "author": "syntaxbush",
+  "points": 63,
+  "created_at": "2026-06-25T02:41:47.000Z",
+  "created_at_i": 1782355307,
+  "text": "<p>...</p>",          // 含 HTML 标签 + 实体
+  "children": [                  // 递归嵌套，整棵树都在一份 JSON 里
+    { "id": ..., "author": ..., "text": ..., "points": ..., "children": [...] }
+  ]
+}
+```
+
+### 清洗 + 扁平化（Python，已实测）
+
+```python
+import json, re
+from html import unescape
+
+def clean(s):
+    if not s: return ''
+    s = re.sub(r'<[^>]+>', '', s)
+    s = unescape(s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+def flatten(node, depth=0, out=None):
+    out.append({
+        'id': node['id'], 'author': node.get('author', '[deleted]'),
+        'points': node.get('points'), 'depth': depth,
+        'reply_count': len(node.get('children', [])),
+        'text': clean(node.get('text') or ''),
+        'created': node.get('created_at', ''),
+    })
+    for c in node.get('children', []):
+        flatten(c, depth+1, out)
+    return out
+
+data = json.loads(open('/tmp/hn.json').read())
+all_comments = flatten(data)
+```
+
+### 章节组织（取代默认模式）
+
+讨论线程**不按作者结构拆**，而是按**立场聚类**成 3-6 个派别：
+
+1. **拉平 + 排序**：先按 `depth ≤ 1` 过滤顶层评论，再按 `len(text)` 降序拿前 10–12 条长评论 + 按 `reply_count` 降序拿前 5 条高互动评论
+2. **聚类成派**：人工（或让 LLM）把评论归到 3–6 个立场簇，例如：
+   - 「认同 OP / 描述现象」
+   - 「反对 OP 前提 / 提供对照」
+   - 「长期预测 - 替代论」
+   - 「长期预测 - 重组论」
+   - 「哲学/方法论反驳」
+3. **§ 3 用表格呈现「立场矩阵」**（不堆 bullet）：
+   ```markdown
+   | 立场 | 代表评论者 | 核心论据 |
+   |------|-----------|---------|
+   | **会消失，类似 "Computer"** | linzhangrun、entropyneur | "Computer" 1950 年代是职位，15 年消失 |
+   | **会重组，不会消失** | fibonachos、fullstackchris | 写代码从来不是难点，**理解问题 + 设计解法**才是 |
+   ```
+4. **金句必须 blockquote**：讨论帖的金句密度比文章高得多（1979 IBM 原则、WYSIWYG 类比都是单句精辟），用 `>` 引出 + 标归属
+5. **元观察专属信号**（讨论帖专属 § 4 类型）：
+   - **「OP 立场偏差」**：OP 自己是不是当事人/既得利益者/已离场者
+   - **「投票数据缺失」**：Algolia 早期 `points=null`，要标注"评分系统数据缺失"
+   - **「历史先例被低估」**：评论里出现的类比（WYSIWYG / Computer 职位 / 制造业）哪些被作者忽视了
+   - **「软广识别」**：评论里推销自家产品的厂商声音（如 AINAScan / YC 公司 founder）需要明示
+   - **「金句归属」**：一条 30 年前的原则（1979 IBM）被某评论者引用，**追源**比当金句重要
+
+### Reddit / X 适配
+
+| 平台 | 端点 | 备注 |
+|------|------|------|
+| **Reddit** | `https://www.reddit.com/r/<sub>/comments/<id>/.json` | 返回 `[post, comments]` 两层 list；comments 用 `data.children` 嵌套 `more` 占位符要二次 lazy-load |
+| **X / Twitter** | ❌ 公开 API 已死 | 只能 `browser_use` + 截图 + 手动识别；长 thread 用 `scroll_and_collect` |
+| **Lobsters** | `https://lobste.rs/r/<id>.json` | 类似 HN Algolia，但结构更扁 |
+| **Slashdot** | 无公开 API | 必须 browser_use 或 curl HTML |
+
+### Anti-Patterns（讨论帖专属）
+
+❌ **不要逐条翻译评论** —— 必须**聚类成派别**才能体现立场光谱  
+❌ **不要只列 top-voted 评论** —— HN 高赞评论常被讽刺/段子占满，**实质立场在低赞长评里**  
+❌ **不要忽略子线程** —— depth ≥2 的回复往往反驳顶层立场，最有意思的反驳在此  
+❌ **不要把厂商软广当独立观察** —— AINAScan / YC founder 类的评论要标注「厂商声音」  
+❌ **不要假设 points 字段可信** —— 发布后 2-4 小时内为 `null`，要明示「评分数据缺失」  
 
 ---
 
