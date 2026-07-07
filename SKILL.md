@@ -1,6 +1,6 @@
 ---
 name: summarize
-version: 1.2.0
+version: 1.3.0
 description: |
   Summarize a web article, blog post, newsletter, HN thread, tweet, or any other
   long-form content the user shares a link to. Produces a structured Chinese
@@ -15,6 +15,8 @@ description: |
   强制附加每条原文链接方便展开阅读。
   对 Hacker News / Reddit 类讨论线程，优先走 Algolia / .json API
   （curl HTML 在 iSH 出站经常被 GFW 墙，browser_use WebKit 偶发 about:blank）。
+  对 podcast URL（Apple Podcasts / Spotify share / 小宇宙），先走 iTunes Lookup
+  API 拿节目元数据 + show notes，避开 WebKit 区域锁定的网页播放器。
 ---
 
 # Summarize
@@ -178,11 +180,14 @@ description: |
 1. **抓取**：`browser_use navigate` → `wait_for_dom_stable` → 必要时 `scroll` / `screenshot`
    - 若浏览器被防爬/付费墙，备用 `curl` + 解析
    - **HN / Reddit 链接 → 切到 Discussion Thread Mode**（Algolia / .json API），不要走 HTML 抓取
+   - **Apple Podcasts / 播客分享链接 → 切到 Podcast Source Mode**（iTunes Lookup API），不要尝试在 WebKit 播音频
+   - **News digest / 周报 / 月报** → 切到 Digest Mode
    - 若内容很短（< 300 字），仍跑模板但压缩正文
 2. **读全文**：用 `get_readable` 或 `get_text` 提取内容，**不要只读开头**
 3. **判断内容类型 → 选模式**：
    - **digest / 周刊 / newsletter**：扫 H2/H3 数量 + outbound 链接数 → 切到 Digest Mode
    - **讨论线程（HN / Reddit / X）**：评论嵌套树 → 切到 Discussion Thread Mode
+   - **播客单期节目**：URL 含 `podcasts.apple.com/*/id\d+\?i=\d+` → 切到 Podcast Source Mode
    - **普通文章 / 教程 / 新闻**：默认模式，跳到 step 5
 4. **识别结构**：先扫一遍标出 H1/H2/H3，**保留作者原有结构意图**
 5. **提炼主题**：用你自己的话写下 3-8 个主题，写成章节标题
@@ -360,6 +365,139 @@ all_comments = flatten(data)
 ❌ **不要忽略子线程** —— depth ≥2 的回复往往反驳顶层立场，最有意思的反驳在此  
 ❌ **不要把厂商软广当独立观察** —— AINAScan / YC founder 类的评论要标注「厂商声音」  
 ❌ **不要假设 points 字段可信** —— 发布后 2-4 小时内为 `null`，要明示「评分数据缺失」  
+
+---
+
+## Podcast Source Mode（Apple Podcasts / 小宇宙 / Spotify share link）
+
+> 当 URL 指向**单期播客节目**（而非节目主页 / 个人主页 / 评论线程），默认按本节抓取 + 组织。
+> 核心约束：**网页播放器被区域锁定 + 无 transcript API**——只能拿到**元数据 + show notes**，不能拿到谈话内容。摘要必须明示这一局限。
+
+### 抓取优先级（按可用性降序）
+
+| # | 方案 | 命令 / 端点 | 适用 | 已知问题 |
+|---|------|------------|------|----------|
+| 1 | **iTunes Lookup API** | `curl -sL "https://itunes.apple.com/lookup?id=<SHOW_ID>&entity=podcastEpisode&limit=200&country=CN" -A "Mozilla/5.0 ..."` | **所有公开播客首选**——show ID 从 URL `id=\d+` 抓 | 部分小众 podcast id 未录入 iTunes 目录（概率 < 5%） |
+| 2 | `browser_use` 拿 show notes | `navigate` 节目页 + `get_text` / `screenshot` | iTunes API 拿不到时 fallback | WebKit 经常区域锁死视频 / 音频，但**文本 metadata 通常仍可见** |
+| 3 | RSS feed 直接抓 | feedUrl 字段（iTunes API 已返回），`curl -sL <feed.xml>` | Apple Podcasts 网页完全被墙时 | 中文商业访谈很多走小宇宙代发（`feed.xyzfm.space/<token>`），RSS 多半可达 |
+
+**经验**：`podcasts.apple.com/cn/podcast/.../id<SHOW_ID>?i=<EPISODE_ID>` 在 iSH WebKit 里**网页播放器 90% 弹 "Content Restricted"**，但 show notes div 经常还能渲染（章节时间戳、嘉宾简介、关联节目）。iTunes Lookup API（`itunes.apple.com/lookup`）跟 `podcasts.apple.com` 是**两个独立域名**——前者未被 GFW / 区域墙，后者频繁被锁，所以**第一步就走 API**。Spotify / 小宇宙 share link 没有公开 Lookup API，需要先跳转或反查。
+
+### iTunes Lookup JSON 结构
+
+```json
+{
+  "resultCount": 149,
+  "results": [
+    {
+      "wrapperType": "track",
+      "kind": "podcast",
+      "collectionId": 1000000000000,
+      "trackId": 1000000000000,
+      "artistName": "<主持人/机构>",
+      "collectionName": "<节目名>",
+      "feedUrl": "https://<host>/<token>/",
+      "trackCount": 100,
+      "releaseDate": "YYYY-MM-DDTHH:MM:SSZ",
+      "primaryGenreName": "科技"
+    },
+    {
+      "wrapperType": "podcastEpisode",
+      "trackName": "<集数. 嘉宾/主题：副标题>",
+      "trackId": 1000000000001,
+      "collectionId": 1000000000000,
+      "releaseDate": "YYYY-MM-DDTHH:MM:SSZ",
+      "trackTimeMillis": 7200000,
+      "trackViewUrl": "https://podcasts.apple.com/.../id...?i=1000000000001",
+      "description": "<show notes, 通常含简介 + 章节时间戳 + 关联节目 + 免责声明>",
+      "country": "CHN"
+    },
+    ...
+  ]
+}
+```
+
+### 从 URL 提取 Show ID + Episode ID
+
+```bash
+# 形如 https://podcasts.apple.com/<region>/podcast/<slug>/id<SHOW_ID>?i=<EPISODE_ID>
+URL="https://podcasts.apple.com/cn/podcast/<slug>/id1000000000000?i=1000000000001"
+SHOW_ID=$(echo "$URL" | grep -oP 'id\d+' | tr -d 'id')
+EPISODE_ID=$(echo "$URL" | grep -oP 'i=\d+' | tr -d 'i=')
+```
+
+### 定位目标 episode + 提取 show notes
+
+```python
+import json
+data = json.load(open('/var/minis/workspace/podcast_episodes.json'))
+
+# 找节目 metadata（results[0], wrapperType=track, kind=podcast）
+podcast = next(r for r in data['results'] if r.get('kind') == 'podcast')
+
+# 找目标 episode（用 episodeId 精确匹配；fallback: 特征词匹配 trackName）
+episodes = [r for r in data['results'] if r.get('wrapperType') == 'podcastEpisode']
+target = next((e for e in episodes if e.get('trackId') == int(EPISODE_ID)), None)
+if not target:
+    target = next((e for e in episodes if '<特征词>' in e.get('trackName','')), None)
+
+# 用字段
+print(podcast['collectionName'], podcast['artistName'], podcast['trackCount'])
+print(target['trackName'], target['releaseDate'], target['trackTimeMillis'])
+print(target['description'])  # show notes, 通常含简介 + 章节时间戳
+```
+
+### 章节时间戳解析（show notes 末尾常见格式）
+
+| 格式 | 示例 | 解析 |
+|------|------|------|
+| 显式时间戳 | `MM:SS 主题名` | `MM:SS / HH:MM:SS 主题名` |
+| 隐性主题段 | `嘉宾名：xxx...` | speaker label + 段落，按空行分段 |
+| 关联节目块 | `《和张祥雨聊，xxx》` | 节目级引用，标注于 § 3 / § 4 跨篇联系 |
+
+把 show notes 解析成章节表（`时间 → 标题`），落到 § 3 正文里作为「节目脉络」表格。
+
+### § 1 基本信息补充字段
+
+- **节目 / 集数 / 总集数** —— `trackCount` 字段
+- **RSS Feed** —— `feedUrl`（如果能拿全文 RSS，纳入 fallback）
+- **免责声明** —— show notes 末尾常见 `本内容不作为投资建议`，原样列出
+- **时长** —— `trackTimeMillis / 1000 / 60` 分钟
+
+### § 4 元观察专属类型（播客专属）
+
+- **「内容可获取性」**：明示「只能拿到 show notes + 元数据，不能拿到 2 小时访谈内容」，避免用户误以为摘要覆盖全片
+- **「嘉宾背景推断」**：从公开履历（公司 / 学历 / 历史创业）反推访谈语境——这部分**必须可验证**，不能编造。嘉宾身份如能 cross-check（Wikipedia / 公司官网 / Wind 之类的企业库），就标注信源
+- **「章节密度的隐含信号」**：show notes 把某个主题放 15 分钟还是 1 小时 14 分钟不是任意的——**前期 = 节目组认为最重要 / 后期 = 延展观察或哲学反思**
+- **「show notes 末行」**：很多中文访谈 show notes 末行是「期待 XX 年，我们和 XX 共同进步」类温和期许 + 章节目录 + 关联节目 + 免责声明——这三段常一起出现
+- **「配套访谈」**：Apple Podcasts show notes 末尾常有 cross-promotion（如「相关：另一期第 X 期」），是天然的跨篇联系信号
+
+### 限制 / Anti-Pattern
+
+❌ **不要假装你听到了 2 小时访谈内容**——只拿到 show notes 就只说 show notes  
+❌ **不要把 show notes 的 description 翻译 / 转述当成节目正文**——它是节目组的预告文案，不是访谈本身  
+❌ **不要无中生有嘉宾背景**——只在公开可查的范围内 cross-check（公司官网 / 维基百科 / 公开演讲视频标题）  
+❌ **不要把 Spotify / 小宇宙的 share link 直接当成 Apple Podcasts ID**——必须先解析  
+❌ **show notes description 通常 < 500 字符，不要硬撑五段式**——足够就 § 1 + 章节表 + 元观察 + 方向  
+❌ **transcript 不公开就别硬挖**——播客普遍无公开文字稿，硬挖会触发平台风控  
+
+### 小宇宙 / Spotify 适配
+
+| 平台 | 端点 | 备注 |
+|------|------|------|
+| **小宇宙** | `https://www.xiaoyuzhoufm.com/episode/<id>` 页面 `__NEXT_DATA__` JSON | 无公开 API，但 HTML 里嵌 SSR 数据，curl + grep 可拿 |
+| **Spotify** | `https://open.spotify.com/episode/<id>` 无公开 API | 退到 Apple Podcasts 反查同名 / 同 show，或承认无 transcript |
+| **Apple Podcasts URL 反查** | Apple Podcasts Web 上 `?i=<EPISODE_ID>` 是稳定的 | 即使网页被墙，URL 里的 ID 仍可作为 iTunes API 的 EPISODE_ID |
+
+### 与默认 / Digest / Discussion 模式的差异
+
+| 维度 | 默认 | Digest | Discussion | Podcast |
+|------|------|--------|------------|---------|
+| 主要 source | HTML / RSS | HTML 内嵌 outbound 链 | 评论嵌套树 | iTunes API JSON |
+| 内容可获得性 | 全文 | 标题 + 简介 | 评论原文 | **show notes only** |
+| § 3 主线 | 文章结构 | 板块结构 | 立场聚类 | **章节时间戳 + 嘉宾背景** |
+| § 4 元观察重点 | 论点 / 隐藏背景 | 跨篇联系 / 板块结构 | 立场偏差 / 数据缺失 | **内容可获取性 / 嘉宾验证** |
+| 长度 | 400-1500 字 | 800-2000 字 | 1000-2000 字 | 500-1200 字（受 show notes 长度限制） |
 
 ---
 
